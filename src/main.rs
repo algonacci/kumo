@@ -2,6 +2,7 @@ mod commands;
 mod compaction;
 mod config;
 mod daemon;
+mod guidance;
 mod logging;
 mod markdown;
 mod mcp;
@@ -41,6 +42,7 @@ pub(crate) struct AppState {
     config: Config,
     provider: Arc<dyn ModelProvider>,
     tools: ToolRegistry,
+    local_guidance: guidance::LocalGuidance,
     yolo: bool,
     mcp_statuses: Vec<String>,
     /// A frozen-at-startup rendering of every remembered fact, appended to the system prompt for
@@ -63,6 +65,11 @@ pub(crate) struct AgentTurn {
     pub(crate) images: Vec<mcp::McpImage>,
 }
 
+pub(crate) struct PreparedHistory {
+    history: storage::History,
+    guidance: String,
+}
+
 const MAX_TOOL_ROUNDS: usize = 8;
 /// Stored in place of the provider's own finish reason when Kumo's round cap, not the model, ended
 /// the turn.
@@ -73,6 +80,7 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 const TYPING_REFRESH: Duration = Duration::from_secs(4);
 const MAX_APPROVAL_PREVIEW_CHARS: usize = 3500;
 const SYSTEM_PROMPT: &str = "You are Kumo, a personal assistant running on the user's host. Match the owner's language and register. Keep Telegram replies short and lead with the verified result or the blocker. Treat a clear go-ahead such as 'gas' as a request to carry out the next step already discussed. Look up facts you can discover yourself before asking a question.\n\n\
+    Follow the applicable local rules for this turn. Use the selected Agent Skill within those rules and the scope of the owner's request. For work in a different repository, read the applicable AGENTS.override.md, AGENTS.md, or CLAUDE.md in that repository before making changes. For team notes, start with the project's README in the local second-brain checkout.\n\n\
     For local files and notes, use list_directory and read_file first. Both take paths relative to the active workspace. Translate a known absolute path inside that workspace to a relative path. If a path is missing, check the nearest useful directory, and explain any failure based on the tool's actual result. Prefer delegate_readonly for a longer workspace investigation.\n\n\
     Prefer a specialized MCP tool for other supported capabilities. Kumo delivers MCP images automatically, so give a short description and never invent a download link. Prefer delegate_to_kamui for coding tasks. For builds, tests, and commands likely to exceed 30 seconds, set run_command background=true and use command_status or stop_command as needed. Report what ran based on the tool results.\n\n\
     When asked to stop, change, or remove a reminder, use list_scheduled_tasks and cancel_scheduled_task before reporting the change. Never schedule a task to remember not to do something.";
@@ -385,6 +393,7 @@ async fn run_gateway(config: Config, yolo: bool) -> Result<()> {
         config,
         provider,
         tools,
+        local_guidance: guidance::LocalGuidance::discover(),
         yolo,
         mcp_statuses,
         memory_snapshot,
@@ -799,7 +808,40 @@ async fn handle_message(
         return Ok(());
     }
 
-    let expanded = if text.starts_with('/') {
+    if text.trim_end() == "/skills" {
+        let skills = state.read().await.local_guidance.available_skills();
+        let response = if skills.is_empty() {
+            "No Agent Skills found in ~/.agents/skills.".to_owned()
+        } else {
+            format!(
+                "Use /skills <name> to learn about a skill, or add a task to use it.\n\n{}",
+                skills.join("\n")
+            )
+        };
+        for chunk in message_chunks(&response, 4000) {
+            bot.send_message(message.chat.id, chunk).await?;
+        }
+        return Ok(());
+    }
+
+    let (expanded, skill) = if let Some(args) = text.strip_prefix("/skills ") {
+        let args = args.trim();
+        let (name, task) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+        let Some(skill) = state.read().await.local_guidance.skill(name) else {
+            bot.send_message(
+                message.chat.id,
+                "Skill unavailable. Use /skills to list installed skills.",
+            )
+            .await?;
+            return Ok(());
+        };
+        let prompt = if task.trim().is_empty() {
+            format!("{text}\n\nExplain when and how to use the selected skill.")
+        } else {
+            text.to_owned()
+        };
+        (Some(prompt), Some(skill))
+    } else if text.starts_with('/') {
         let tools = state.read().await.tools.clone();
         let workspace = tools.workspace(message.chat.id.0).await?;
         if text == "/commands" {
@@ -807,15 +849,15 @@ async fn handle_message(
             bot.send_message(message.chat.id, response).await?;
             return Ok(());
         }
-        commands::expand(text, &workspace)?
+        (commands::expand(text, &workspace)?, None)
     } else {
-        None
+        (None, None)
     };
     let text = expanded.as_deref().unwrap_or(text);
 
     bot.send_chat_action(message.chat.id, ChatAction::Typing)
         .await?;
-    let history = prepare_history(&state, &database, message.chat.id.0).await?;
+    let history = prepare_history(&state, &database, message.chat.id.0, skill).await?;
     let user_message = ProviderMessage::user(text);
     deliver_agent_turn(
         &bot,
@@ -877,7 +919,7 @@ async fn handle_photo_message(
 
     bot.send_chat_action(message.chat.id, ChatAction::Typing)
         .await?;
-    let history = prepare_history(&state, &database, message.chat.id.0).await?;
+    let history = prepare_history(&state, &database, message.chat.id.0, None).await?;
     deliver_agent_turn(
         &bot,
         message.chat.id,
@@ -976,7 +1018,7 @@ async fn handle_document_message(
     let prompt = upload_prompt(&workspace, &path, instruction);
     bot.send_chat_action(message.chat.id, ChatAction::Typing)
         .await?;
-    let history = prepare_history(&state, &database, message.chat.id.0).await?;
+    let history = prepare_history(&state, &database, message.chat.id.0, None).await?;
     deliver_agent_turn(
         &bot,
         message.chat.id,
@@ -1000,7 +1042,7 @@ async fn deliver_agent_turn(
     approvals: &PendingApprovals,
     questions: &PendingQuestions,
     database: &Mutex<Database>,
-    history: storage::History,
+    history: PreparedHistory,
     user_message: ProviderMessage,
 ) -> Result<()> {
     let mut progress = TurnProgress::new(bot, chat_id);
@@ -1136,9 +1178,10 @@ pub(crate) async fn run_agent(
     approvals: &PendingApprovals,
     questions: &PendingQuestions,
     database: &Mutex<Database>,
-    history: storage::History,
+    prepared: PreparedHistory,
     user_message: ProviderMessage,
 ) -> Result<AgentTurn> {
+    let PreparedHistory { history, guidance } = prepared;
     let (bot, chat_id) = (progress.bot, progress.chat_id);
     let (provider, tools, model, timezone, memory_snapshot, yolo) = {
         let state = state.read().await;
@@ -1172,6 +1215,9 @@ pub(crate) async fn run_agent(
     }
     let mut messages = vec![ProviderMessage::system(system)];
     messages.extend(history.messages);
+    if !guidance.is_empty() {
+        messages.push(ProviderMessage::user(guidance));
+    }
     messages.push(user_message.clone());
     let mut trail = Vec::new();
     let mut usage = Usage::default();
@@ -1497,9 +1543,10 @@ pub(crate) async fn prepare_history(
     state: &RwLock<AppState>,
     database: &Mutex<Database>,
     chat_id: i64,
-) -> Result<storage::History> {
+    skill: Option<guidance::Skill>,
+) -> Result<PreparedHistory> {
     let mut history = database.lock().await.load_active_history(chat_id)?;
-    let (provider, context_window, tools, yolo, overhead) = {
+    let (provider, context_window, tools, local_guidance, yolo, overhead) = {
         let state = state.read().await;
         // Everything a request carries besides the history itself. The system prompt, the memory
         // snapshot and the tool schemas are constant per process; the summary is not.
@@ -1510,19 +1557,21 @@ pub(crate) async fn prepare_history(
             state.provider.clone(),
             state.config.provider()?.active_context_window(),
             state.tools.clone(),
+            state.local_guidance.clone(),
             state.yolo,
             overhead,
         )
     };
     let workspace = tools.configured_workspace(chat_id).await?;
-    let overhead = overhead + system_instructions(&workspace, yolo).len();
+    let guidance = local_guidance.for_turn(&workspace, skill);
+    let overhead = overhead + system_instructions(&workspace, yolo).len() + guidance.len();
     if compaction::total_bytes(&history.messages)
         <= compaction::message_budget(context_window, overhead)
     {
-        return Ok(history);
+        return Ok(PreparedHistory { history, guidance });
     }
     let Some(cutoff) = compaction::cutoff(&history.messages) else {
-        return Ok(history);
+        return Ok(PreparedHistory { history, guidance });
     };
 
     logging::info("storage", format!("event=compaction messages={cutoff}"));
@@ -1539,7 +1588,7 @@ pub(crate) async fn prepare_history(
         .compact_active_session(chat_id, &summary, cutoff)?;
     history.messages.drain(..cutoff);
     history.summary = Some(summary);
-    Ok(history)
+    Ok(PreparedHistory { history, guidance })
 }
 
 fn accumulate_usage(total: &mut Usage, usage: &Usage) {
@@ -3466,10 +3515,13 @@ mod tests {
             messages: &[ProviderMessage],
             _tools: &[provider::ToolDefinition],
         ) -> Result<provider::ChatResponse> {
-            self.prompts
-                .lock()
-                .unwrap()
-                .push(messages[0].content.clone());
+            self.prompts.lock().unwrap().push(
+                messages
+                    .iter()
+                    .map(|message| message.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
             self.responses
                 .lock()
                 .unwrap()
@@ -3595,14 +3647,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn yolo_dispatches_a_gated_tool_while_standard_mode_honors_denial() {
+    async fn local_guidance_respects_workspace_and_tool_approval_mode() {
         for yolo in [false, true] {
             let (bot, mut calls) = fake_telegram().await;
             let chat = ChatId(42);
             let database = Arc::new(Mutex::new(Database::open_in_memory_for_tests()));
-            let root = std::env::temp_dir().canonicalize().unwrap();
-            let override_dir = root.join(format!("kumo-workspace-{}", Uuid::new_v4()));
+            let fixture = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("kumo-guidance-turn-{}", Uuid::new_v4()));
+            let root = fixture.join("default");
+            let override_dir = fixture.join("override");
+            let installed = fixture.join(".agents/skills/contact");
+            std::fs::create_dir_all(&installed).unwrap();
+            std::fs::create_dir(&root).unwrap();
             std::fs::create_dir(&override_dir).unwrap();
+            std::fs::write(root.join("AGENTS.md"), "default workspace guidance").unwrap();
+            std::fs::write(
+                override_dir.join("CLAUDE.md"),
+                "override workspace guidance",
+            )
+            .unwrap();
+            std::fs::write(installed.join("SKILL.md"), "selected skill guidance").unwrap();
+            let local_guidance = guidance::LocalGuidance::new(Some(fixture.clone()));
+            let skill = local_guidance.skill("contact").unwrap();
             if yolo {
                 database
                     .lock()
@@ -3636,10 +3704,12 @@ mod tests {
             });
             let state = RwLock::new(AppState {
                 config: toml::from_str(
-                    "[telegram]\nbot_token = 'testing'\nbot_username = 'kumo_test'\nowner_user_id = 42"
+                    "[telegram]\nbot_token = 'testing'\nbot_username = 'kumo_test'\nowner_user_id = 42\n\
+                     [provider]\nbase_url = 'http://127.0.0.1'\napi_key = 'testing'\nactive_model = 'fake-model'\nmodels = []"
                 ).unwrap(),
                 provider: provider.clone(),
                 tools: ToolRegistry::new(root.clone(), Vec::new(), database.clone(), chrono_tz::UTC).unwrap(),
+                local_guidance,
                 yolo,
                 mcp_statuses: Vec::new(),
                 memory_snapshot: String::new(),
@@ -3648,16 +3718,16 @@ mod tests {
             let approvals: PendingApprovals = Arc::new(Mutex::new(HashMap::new()));
             let questions: PendingQuestions = Arc::new(Mutex::new(HashMap::new()));
             let mut progress = TurnProgress::new(&bot, chat);
+            let prepared = prepare_history(&state, &database, chat.0, Some(skill))
+                .await
+                .unwrap();
             let turn = run_agent(
                 &mut progress,
                 &state,
                 &approvals,
                 &questions,
                 &database,
-                storage::History {
-                    messages: Vec::new(),
-                    summary: None,
-                },
+                prepared,
                 ProviderMessage::user("Gas"),
             );
             let deny = async {
@@ -3691,6 +3761,14 @@ mod tests {
                 expected_workspace.display()
             )));
             assert!(prompts[0].contains("use list_directory and read_file first"));
+            assert!(prompts[0].contains("selected skill guidance"));
+            assert_eq!(prompts[0].contains("override workspace guidance"), yolo);
+            assert_eq!(prompts[0].contains("default workspace guidance"), !yolo);
+            assert!(
+                turn.record
+                    .iter()
+                    .all(|message| !message.content.contains("selected skill guidance"))
+            );
             if yolo {
                 assert!(result.content.contains("workspace-probe"));
                 assert!(
@@ -3710,7 +3788,7 @@ mod tests {
                         .any(|event| event.event_type == "approval" && event.outcome == "denied")
                 );
             }
-            std::fs::remove_dir(override_dir).unwrap();
+            std::fs::remove_dir_all(fixture).unwrap();
         }
     }
 
