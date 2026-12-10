@@ -15,7 +15,7 @@ capabilities. Kamui remains an independent coding agent and does not need to kno
 ## Status
 
 Kumo currently provides a single-user Telegram bot backed by an OpenAI-compatible model provider,
-with persistent conversation sessions, workspace inspection, and approval-gated command execution.
+with persistent conversation sessions, workspace inspection, and a choice of approval modes.
 File editing is delegated to Kamui (see Host tools below) rather than implemented directly in Kumo.
 
 ## Install
@@ -150,7 +150,7 @@ status if anything failed, so it's usable as a pre-flight check in a script.
 
 - `/new` starts a fresh conversation while retaining the previous session in storage. Also clears
   any standing "Always allow" tool grants for the chat (see Host tools below).
-- `/status` shows the active session, model, workspace, MCP status, usage, and database path.
+- `/status` shows the active session, model, workspace, approval mode, MCP status, usage, and database path.
 - `/reminders` lists this chat's pending scheduled tasks with their next run time and, for
   recurring ones, the repeat interval.
 - `/reminders cancel <id>` cancels a pending scheduled task by an unambiguous ID prefix (as shown by
@@ -282,7 +282,7 @@ The model may call these tools while answering:
 
 - `read_file` reads UTF-8 files up to 64 KiB inside the configured workspace.
 - `list_directory` lists up to 200 entries inside the configured workspace.
-- `run_command` runs a shell command in the workspace only after explicit Telegram approval. Set
+- `run_command` runs a shell command in the workspace. Set
   `background: true` for a long build or test; Kumo returns a job ID immediately and sends the
   result later.
 - `command_status` and `stop_command` inspect or stop a background job. `/jobs` and
@@ -290,8 +290,8 @@ The model may call these tools while answering:
 - `delegate_readonly` gives a multi-step workspace investigation to a fresh sub-agent with only
   `read_file` and `list_directory`, then returns only its final answer to the main conversation.
 - `delegate_to_kamui` hands a coding task to [Kamui](https://github.com/algonacci/kamui) — reading,
-  editing, or running commands against files in the workspace — only after explicit Telegram
-  approval. Kamui runs its own agent loop (`kamui -p <task> --auto-approve`) with a proper
+  editing, or running commands against files in the workspace. Kamui runs its own agent loop
+  (`kamui -p <task> --auto-approve`) with a proper
   diff-reviewed file editor, so this is the right tool for anything that involves changing files;
   `run_command` remains for one-off shell commands. Only offered to the model when a `kamui` binary
   is found on `PATH` at startup, and bounded to a 5-minute timeout. The chat sees a short summary —
@@ -323,8 +323,9 @@ The model may call these tools while answering:
 Tool calls are bounded to eight rounds per message. Paths are canonicalized and must remain inside
 the workspace, including through symlinks.
 
-Every command or Kamui delegation request displays **Allow once**, **Always allow**, and **Deny**
-buttons in Telegram. Approval expires after two minutes and cannot be replayed. **Always allow**
+In standard mode, a gated command, Kamui delegation, or MCP call displays **Allow once**,
+**Always allow**, and **Deny** buttons in Telegram. Approval expires after two minutes and
+cannot be replayed. **Always allow**
 grants that tool (not that specific command — any future call to the same tool, e.g. every
 `run_command` invocation) a standing pass for the rest of the chat's active session: further calls
 to it skip the approval prompt entirely until `/new` starts a fresh session, which clears all
@@ -336,6 +337,12 @@ when it runs (respecting any standing Always-allow grant), so an unattended task
 to the usual 2-minute approval window) for the owner to respond. `ask_user` waits the same two
 minutes; if nobody answers in time, the question is withdrawn (its buttons stop working) and the
 model is told the user didn't answer, so the turn can still finish rather than hanging indefinitely.
+
+Start Kumo with `kumo run --yolo` to execute tools directly, including shell commands, Kamui,
+and MCP. The setting applies to both Telegram turns and scheduled tasks. Tools use the account
+that runs Kumo. The gateway still checks the Telegram owner and records tool requests, results,
+and `yolo` decisions for calls that would normally be gated. To use this mode with an existing
+Linux user service, add `--yolo` to the unit's `ExecStart` and reload and restart the service.
 
 Background commands are stored in SQLite and continue outside the initiating agent turn. The
 scheduler checks for finished jobs every 30 seconds and delivers their output to the owning chat.
@@ -451,8 +458,10 @@ scripts; Kamui remains reserved for actual codebase changes.
 Foreground runtime logs use a consistent `[timestamp] [LEVEL] [component] message` format. MCP
 startup, Telegram updates, model/tool duration, generated image delivery, scheduler activity, and
 full error chains are logged without including message text, tool arguments, tokens, or secrets.
-For visible user progress, meaningful MCP, Kamui, and shell operations post a Telegram status such
-as `🛠️ Sedang menjalankan ...`, then edit it to `✅ selesai` or `❌ gagal` with elapsed time.
+Kumo gives the model the active workspace path so it can inspect local files before reaching for
+shell or MCP. It follows the owner's language and gives a typing indicator during active work.
+An operation that reaches five seconds can produce one temporary status per turn. The gateway
+clears it when it sends a question or approval prompt, or finishes delivering the result.
 
 ## Development
 

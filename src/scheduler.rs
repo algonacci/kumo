@@ -8,7 +8,7 @@ use teloxide::prelude::*;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::{
-    AppState, PendingApprovals, PendingQuestions, logging, prepare_history,
+    AppState, PendingApprovals, PendingQuestions, TurnProgress, logging, prepare_history,
     provider::Message as ProviderMessage,
     run_agent, send_formatted, send_mcp_images,
     storage::{Database, ScheduledTask, StaleScheduledTask, StaleTaskOutcome},
@@ -130,9 +130,11 @@ async fn run_due_tasks(
             ),
         );
 
+        let mut progress = TurnProgress::new(bot, chat_id);
         let outcome = run_scheduled_task(
             bot,
             chat_id,
+            &mut progress,
             state,
             approvals,
             questions,
@@ -171,6 +173,7 @@ async fn run_due_tasks(
                 "failed"
             }
         };
+        progress.clear().await;
         // For a successful, recurring task this reschedules it instead of actually marking it
         // completed — see Database::complete_scheduled_task. The timestamp is read here, after
         // the turn has run, so a long turn does not reschedule into its own past.
@@ -253,6 +256,7 @@ fn recurrence_note(task: &ScheduledTask) -> Option<String> {
 async fn run_scheduled_task(
     bot: &Bot,
     chat_id: ChatId,
+    progress: &mut TurnProgress<'_>,
     state: &Arc<RwLock<AppState>>,
     approvals: &PendingApprovals,
     questions: &PendingQuestions,
@@ -262,8 +266,7 @@ async fn run_scheduled_task(
 ) -> Result<()> {
     let history = prepare_history(state, database, chat_id.0).await?;
     let turn = run_agent(
-        bot,
-        chat_id,
+        progress,
         state,
         approvals,
         questions,

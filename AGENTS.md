@@ -29,7 +29,7 @@ Telegram update
                 └─ prepare_history → compaction if over budget  main.rs:1401
                    └─ run_agent, ≤ 8 tool rounds     main.rs:1038
                       ├─ ask_user / delegate_readonly intercepted before dispatch  main.rs:1137-1152
-                      ├─ requires_confirmation → request_approval → Telegram buttons  main.rs:1154-1216
+                      ├─ tool approval → --yolo audit or Telegram buttons in standard mode
                       └─ tools.dispatch                    tools.rs:390
                    └─ save_turn, only on success   main.rs:976
 ```
@@ -231,7 +231,9 @@ does; `prune_terminal_command_jobs` asks `status != 'running'` and needed no cha
 **Permission policy lives in the agent loop, not in tools.** A tool answers `requires_confirmation`;
 `run_agent` decides what to do about it. That is why an MCP tool, `run_command` and
 `delegate_to_kamui` all get the identical prompt, audit rows and standing-grant behaviour without
-any of them containing approval code.
+any of them containing approval code. `kumo run --yolo` skips prompts for the entire gateway,
+including scheduled turns. Calls that would require approval get a `yolo` audit event. The flag
+does not grant operating system permissions or change who can send a Telegram update.
 
 **Scheduling is a SQLite row and a 30-second poll.** No timer wheel, no external cron. A task
 survives a restart because it is still `pending`; `claim_due_scheduled_tasks` (`storage.rs:877`)
@@ -266,13 +268,12 @@ forever is a real incident this project already had.
 reminder is discovered by being delivered, so the way out has to travel with the interruption rather
 than live in a command the reader has to already know.
 
-**`schedule_task` needs no approval; what it later runs does.** Recording a future intent has no
-side effect. The tools that intent invokes go through the ordinary prompt when the task runs, and an
-unattended run can wait out the full 2 minutes for the owner.
+**`schedule_task` needs no approval.** When a scheduled task runs, its calls use the gateway's
+approval mode. An unattended turn in standard mode can wait out the full 2 minutes for the owner.
 
-**The typing indicator wraps work, never a wait.** `with_typing` (`main.rs:1026`) is applied to
-provider calls and tool dispatch but deliberately not to `request_approval` or `ask_user`: showing
-"typing" while the owner is the one being waited on misreports who is holding up the turn.
+**The typing indicator wraps work.** `TurnProgress` covers provider calls and tool dispatch. It
+posts at most one status for a slow operation and clears it when requesting owner input or
+finishing delivery. Both Telegram and scheduler delivery clear it on completion.
 
 **One turn, one lock, one owner.** Multi-user support is an open wishlist item precisely because
 authorization, memory ownership, workspaces, jobs and audit visibility would each need a scoping
@@ -362,9 +363,9 @@ Honest list of what does not work or is not covered. Keep it current: it is read
 so a stale entry sends the next agent to fix something already fixed — and a fixed entry left here is
 a lie told with authority.
 
-- **Nothing in the agent loop is tested against a live provider**, and by construction cannot be.
-  `run_agent`, the approval flow, the scheduler dispatch and the Telegram handlers have no test
-  coverage; what is covered is tools, storage, compaction, markdown, config and the sub-agent.
+- **Agent-loop tests use a fake provider and a loopback Telegram API.** They exercise YOLO dispatch,
+  standard-mode denial, the workspace in the prompt, and temporary progress. Live provider replies,
+  scheduler dispatch, and Telegram update handlers are outside that coverage.
 - **A `Ctrl+C` that outlasts the scheduler's 30-second grace still interrupts a scheduled run.**
   `stop_scheduler` (`main.rs:495`) waits up to `SCHEDULER_SHUTDOWN_GRACE` (`main.rs:473`, 30 s) for
   the scheduler to be between tasks — it holds `turn_lock` for the whole of each one — before
