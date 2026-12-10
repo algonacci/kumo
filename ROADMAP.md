@@ -225,6 +225,9 @@ reminder even by guessing a matching prefix.
 - [x] `/delete <id>` — delete a saved session
 - [x] Per-chat "Always allow" per tool, cleared on `/new`, distinct from per-server MCP trust
 - [x] Typing/progress feedback during long tool rounds
+- [x] One temporary progress message per slow turn, cleared at delivery or when waiting for the owner
+- [x] Workspace-aware local reads and owner-language replies
+- [x] Opt-in `kumo run --yolo` for live and scheduled turns, with audit records
 
 Kumo already stored every session in SQLite and multiplexed one *active* session per Telegram chat,
 but there was no user-facing way to see or return to a session that `/new` had retired — the rows sat

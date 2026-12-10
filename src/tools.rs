@@ -162,7 +162,7 @@ impl ToolRegistry {
             },
             ToolDefinition {
                 name: "run_command".to_owned(),
-                description: "Run a shell command in the configured workspace after the user explicitly approves it. Use this for checks, builds, tests, and other host tasks."
+                description: "Run a shell command in the active workspace. Kumo handles any required approval. Use this for checks, builds, tests, and other host tasks."
                     .to_owned(),
                 parameters: json!({
                     "type": "object",
@@ -209,7 +209,7 @@ impl ToolRegistry {
                 description: "Delegate a coding task (reading, editing, or running commands \
                               against files in the workspace) to Kamui, an independent coding \
                               agent. Use this instead of run_command for anything that involves \
-                              editing files. The user must approve the task before it runs."
+                              editing files. Kumo handles any required approval."
                     .to_owned(),
                 parameters: json!({
                     "type": "object",
@@ -344,8 +344,7 @@ impl ToolRegistry {
             name: "ask_user".to_owned(),
             description: "Pause and ask the user a clarifying question before proceeding, when \
                           a task is ambiguous or has multiple reasonable interpretations. This is \
-                          not for approval of a risky action (run_command and delegate_to_kamui \
-                          already ask for that automatically) — use it when you genuinely need \
+                          not for approval of an action (Kumo handles that when required) — use it when you genuinely need \
                           more information to continue, e.g. which of several matching files was \
                           meant, or a preference between reasonable options. The user can tap one \
                           of the offered options or reply with free text instead."
@@ -465,9 +464,13 @@ impl ToolRegistry {
         result.unwrap_or_else(|error| format!("Error: {error:#}"))
     }
 
-    pub async fn workspace(&self, chat_id: i64) -> Result<PathBuf> {
+    pub async fn configured_workspace(&self, chat_id: i64) -> Result<PathBuf> {
         let configured = self.database.lock().await.workspace_for_chat(chat_id)?;
-        let root = configured.unwrap_or_else(|| self.default_root.clone());
+        Ok(configured.unwrap_or_else(|| self.default_root.clone()))
+    }
+
+    pub async fn workspace(&self, chat_id: i64) -> Result<PathBuf> {
+        let root = self.configured_workspace(chat_id).await?;
         let root = root
             .canonicalize()
             .with_context(|| format!("could not resolve workspace {}", root.display()))?;

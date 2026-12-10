@@ -41,6 +41,7 @@ pub(crate) struct AppState {
     config: Config,
     provider: Arc<dyn ModelProvider>,
     tools: ToolRegistry,
+    yolo: bool,
     mcp_statuses: Vec<String>,
     /// A frozen-at-startup rendering of every remembered fact, appended to the system prompt for
     /// every request. Frozen (rather than re-read per turn) so it stays consistent across a turn
@@ -71,7 +72,26 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 /// has to keep saying so.
 const TYPING_REFRESH: Duration = Duration::from_secs(4);
 const MAX_APPROVAL_PREVIEW_CHARS: usize = 3500;
-const SYSTEM_PROMPT: &str = "You are Kumo, a personal assistant running on the user's host. Prefer a specialized MCP tool whenever one directly supports the requested capability; do not recreate that capability with delegate_to_kamui, run_command, or an ad hoc script. When an MCP tool returns image content, the gateway delivers it to the chat automatically, so describe the result briefly and never fabricate a Markdown download link to a local path. You may inspect the configured workspace with read-only tools. For multi-step workspace investigation that would consume several tool rounds, use delegate_readonly so only its final answer enters this conversation. You may request shell commands when needed, but every command requires explicit user approval before Kumo executes it. Set run_command background=true for builds, tests, or other commands likely to exceed 30 seconds; use command_status or stop_command to manage those jobs. Never claim a command ran unless its tool result confirms it. Use delegate_to_kamui only for genuine coding tasks that require reading or editing a codebase, not for generating an artifact already supported by an MCP tool. For coding tasks, prefer delegate_to_kamui over run_command because it runs a dedicated coding agent with a proper diff-reviewed file editor. When the user asks to stop, change, or remove a reminder, call list_scheduled_tasks and then cancel_scheduled_task: a scheduled task keeps running until it is cancelled, so acknowledging the request without cancelling leaves it firing. Never schedule a task in order to remember not to do something.";
+const SYSTEM_PROMPT: &str = "You are Kumo, a personal assistant running on the user's host. Match the owner's language and register. Keep Telegram replies short and lead with the verified result or the blocker. Treat a clear go-ahead such as 'gas' as a request to carry out the next step already discussed. Look up facts you can discover yourself before asking a question.\n\n\
+    For local files and notes, use list_directory and read_file first. Both take paths relative to the active workspace. Translate a known absolute path inside that workspace to a relative path. If a path is missing, check the nearest useful directory, and explain any failure based on the tool's actual result. Prefer delegate_readonly for a longer workspace investigation.\n\n\
+    Prefer a specialized MCP tool for other supported capabilities. Kumo delivers MCP images automatically, so give a short description and never invent a download link. Prefer delegate_to_kamui for coding tasks. For builds, tests, and commands likely to exceed 30 seconds, set run_command background=true and use command_status or stop_command as needed. Report what ran based on the tool results.\n\n\
+    When asked to stop, change, or remove a reminder, use list_scheduled_tasks and cancel_scheduled_task before reporting the change. Never schedule a task to remember not to do something.";
+
+fn approval_label(yolo: bool) -> &'static str {
+    if yolo { "yolo" } else { "standard" }
+}
+
+fn system_instructions(workspace: &std::path::Path, yolo: bool) -> String {
+    let approval = if yolo {
+        "YOLO mode is active. Call the appropriate tool directly when the owner has requested the action."
+    } else {
+        "The gateway displays approval buttons when a tool needs approval. Call the appropriate tool directly and let the gateway display them."
+    };
+    format!(
+        "{SYSTEM_PROMPT}\n\nActive workspace on the host: {}.\n{approval}",
+        workspace.display()
+    )
+}
 /// A user's answer to an approval prompt. `AlwaysAllow` is distinct from `AllowOnce`: it also
 /// grants the calling tool blanket approval for the rest of this conversation (see
 /// `Database::always_allow_tool`), not just this one call.
@@ -252,11 +272,11 @@ async fn main() -> Result<()> {
         existing.expect("configuration exists when onboarding is not needed")
     };
 
-    run_gateway(config).await?;
+    run_gateway(config, matches!(command, Command::Run { yolo: true })).await?;
     Ok(())
 }
 
-async fn run_gateway(config: Config) -> Result<()> {
+async fn run_gateway(config: Config, yolo: bool) -> Result<()> {
     logging::info(
         "gateway",
         format!("status=starting version={}", env!("CARGO_PKG_VERSION")),
@@ -365,6 +385,7 @@ async fn run_gateway(config: Config) -> Result<()> {
         config,
         provider,
         tools,
+        yolo,
         mcp_statuses,
         memory_snapshot,
         tool_schema_bytes,
@@ -374,7 +395,7 @@ async fn run_gateway(config: Config) -> Result<()> {
     logging::info(
         "gateway",
         format!(
-            "status=listening bot=@{} model={} workspace={}",
+            "status=listening bot=@{} model={} workspace={} approval_mode={}",
             current.config.telegram.bot_username,
             current.provider.active_model(),
             current
@@ -383,7 +404,8 @@ async fn run_gateway(config: Config) -> Result<()> {
                 .as_ref()
                 .expect("tools are configured before gateway startup")
                 .workspace
-                .display()
+                .display(),
+            approval_label(current.yolo)
         ),
     );
     drop(current);
@@ -981,9 +1003,9 @@ async fn deliver_agent_turn(
     history: storage::History,
     user_message: ProviderMessage,
 ) -> Result<()> {
-    match run_agent(
-        bot,
-        chat_id,
+    let mut progress = TurnProgress::new(bot, chat_id);
+    let result = run_agent(
+        &mut progress,
         state,
         approvals,
         questions,
@@ -991,8 +1013,19 @@ async fn deliver_agent_turn(
         history,
         user_message,
     )
-    .await
-    {
+    .await;
+    let delivery = deliver_agent_result(bot, chat_id, database, result).await;
+    progress.clear().await;
+    delivery
+}
+
+async fn deliver_agent_result(
+    bot: &Bot,
+    chat_id: ChatId,
+    database: &Mutex<Database>,
+    result: Result<AgentTurn>,
+) -> Result<()> {
+    match result {
         Ok(turn) => {
             for chunk in message_chunks(&turn.answer, 4000) {
                 send_formatted(bot, chat_id, &chunk).await?;
@@ -1043,26 +1076,62 @@ async fn deliver_agent_turn(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-/// Runs `work` while holding Telegram's typing indicator up, so a turn that spends a minute in a
-/// provider call or a shell command does not look like it stalled. Deliberately wrapped around
-/// work only: an approval prompt or an `ask_user` question is Kumo waiting on the owner, and
-/// showing "typing" while the owner is the one being waited on would be a lie.
-async fn with_typing<T>(bot: &Bot, chat_id: ChatId, work: impl Future<Output = T>) -> T {
-    tokio::pin!(work);
-    loop {
-        let _ = bot.send_chat_action(chat_id, ChatAction::Typing).await;
-        tokio::select! {
-            output = &mut work => return output,
-            _ = tokio::time::sleep(TYPING_REFRESH) => {}
+const SLOW_OPERATION: Duration = Duration::from_secs(5);
+
+pub(crate) struct TurnProgress<'a> {
+    bot: &'a Bot,
+    chat_id: ChatId,
+    shown: bool,
+    message: Option<MessageId>,
+}
+
+impl<'a> TurnProgress<'a> {
+    fn new(bot: &'a Bot, chat_id: ChatId) -> Self {
+        Self {
+            bot,
+            chat_id,
+            shown: false,
+            message: None,
+        }
+    }
+
+    async fn work<T>(&mut self, work: impl Future<Output = T>) -> T {
+        let mut typing = tokio::time::interval(TYPING_REFRESH);
+        typing.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let slow = tokio::time::sleep(SLOW_OPERATION);
+        tokio::pin!(work, slow);
+        loop {
+            tokio::select! {
+                biased;
+                output = &mut work => return output,
+                _ = &mut slow, if !self.shown => {
+                    self.shown = true;
+                    match self.bot.send_message(self.chat_id, "⏳ Masih diproses…").await {
+                        Ok(message) => self.message = Some(message.id),
+                        Err(error) => logging::warn("telegram", format!("progress=send_failed error={error:#}")),
+                    }
+                }
+                _ = typing.tick() => {
+                    let _ = self.bot.send_chat_action(self.chat_id, ChatAction::Typing).await;
+                }
+            }
+        }
+    }
+
+    async fn clear(&mut self) {
+        if let Some(message) = self.message.take()
+            && let Err(error) = self.bot.delete_message(self.chat_id, message).await
+        {
+            logging::warn(
+                "telegram",
+                format!("progress=delete_failed error={error:#}"),
+            );
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_agent(
-    bot: &Bot,
-    chat_id: ChatId,
+    progress: &mut TurnProgress<'_>,
     state: &RwLock<AppState>,
     approvals: &PendingApprovals,
     questions: &PendingQuestions,
@@ -1070,17 +1139,24 @@ pub(crate) async fn run_agent(
     history: storage::History,
     user_message: ProviderMessage,
 ) -> Result<AgentTurn> {
-    let (provider, tool_definitions, model, timezone, memory_snapshot) = {
+    let (bot, chat_id) = (progress.bot, progress.chat_id);
+    let (provider, tools, model, timezone, memory_snapshot, yolo) = {
         let state = state.read().await;
         (
             state.provider.clone(),
-            state.tools.definitions(),
+            state.tools.clone(),
             state.provider.active_model().to_owned(),
             state.config.timezone(),
             state.memory_snapshot.clone(),
+            state.yolo,
         )
     };
-    let mut system = SYSTEM_PROMPT.to_owned();
+    let tool_definitions = tools.definitions();
+    let workspace = tools
+        .configured_workspace(chat_id.0)
+        .await
+        .classify(FailureKind::Storage)?;
+    let mut system = system_instructions(&workspace, yolo);
     let now = chrono::Utc::now().with_timezone(&timezone);
     system.push_str(&format!(
         "\n\nCurrent date and time: {} ({timezone}).",
@@ -1103,7 +1179,8 @@ pub(crate) async fn run_agent(
 
     for _ in 0..MAX_TOOL_ROUNDS {
         let model_started = Instant::now();
-        let response = with_typing(bot, chat_id, provider.chat(&messages, &tool_definitions))
+        let response = progress
+            .work(provider.chat(&messages, &tool_definitions))
             .await
             .classify(FailureKind::Provider)?;
         logging::info(
@@ -1158,33 +1235,36 @@ pub(crate) async fn run_agent(
                 )
                 .classify(FailureKind::Storage)?;
             logging::info("tool", format!("name={} status=started", call.name));
-            let progress = send_tool_progress(bot, chat_id, &call.name).await;
             let output = if call.name == "ask_user" {
+                progress.clear().await;
                 ask_user(bot, chat_id, questions, &call.arguments)
                     .await
                     .classify(FailureKind::Telegram)?
             } else if call.name == "delegate_readonly" {
-                let tools = state.read().await.tools.clone();
-                let subagent = with_typing(
-                    bot,
-                    chat_id,
-                    run_readonly_subagent(provider.clone(), tools, chat_id.0, &call.arguments),
-                )
-                .await
-                .classify(FailureKind::Tool)?;
+                let subagent = progress
+                    .work(run_readonly_subagent(
+                        provider.clone(),
+                        tools.clone(),
+                        chat_id.0,
+                        &call.arguments,
+                    ))
+                    .await
+                    .classify(FailureKind::Tool)?;
                 accumulate_usage(&mut usage, &subagent.usage);
                 subagent.answer
             } else {
-                let tools = state.read().await.tools.clone();
-                let always_allowed = tools.requires_confirmation(&call.name)
+                let requires_confirmation = tools.requires_confirmation(&call.name);
+                let always_allowed = !yolo
+                    && requires_confirmation
                     && database
                         .lock()
                         .await
                         .is_tool_always_allowed(chat_id.0, &call.name)
                         .classify(FailureKind::Storage)?;
-                if tools.requires_confirmation(&call.name) && !always_allowed {
+                if requires_confirmation && !yolo && !always_allowed {
                     match tools.preview(&call) {
                         Some(preview) => {
+                            progress.clear().await;
                             match request_approval(bot, chat_id, approvals, &preview)
                                 .await
                                 .classify(FailureKind::Telegram)?
@@ -1201,8 +1281,7 @@ pub(crate) async fn run_agent(
                                             "allow_once",
                                         )
                                         .classify(FailureKind::Storage)?;
-                                    with_typing(bot, chat_id, tools.dispatch(chat_id.0, &call))
-                                        .await
+                                    progress.work(tools.dispatch(chat_id.0, &call)).await
                                 }
                                 ApprovalOutcome::AlwaysAllow => {
                                     let database = database.lock().await;
@@ -1219,8 +1298,7 @@ pub(crate) async fn run_agent(
                                         )
                                         .classify(FailureKind::Storage)?;
                                     drop(database);
-                                    with_typing(bot, chat_id, tools.dispatch(chat_id.0, &call))
-                                        .await
+                                    progress.work(tools.dispatch(chat_id.0, &call)).await
                                 }
                                 ApprovalOutcome::Deny => {
                                     database
@@ -1241,7 +1319,7 @@ pub(crate) async fn run_agent(
                         None => "Error: invalid command arguments".to_owned(),
                     }
                 } else {
-                    if always_allowed {
+                    if requires_confirmation {
                         database
                             .lock()
                             .await
@@ -1250,11 +1328,11 @@ pub(crate) async fn run_agent(
                                 "approval",
                                 Some(&call.name),
                                 None,
-                                "standing_allow",
+                                if yolo { "yolo" } else { "standing_allow" },
                             )
                             .classify(FailureKind::Storage)?;
                     }
-                    with_typing(bot, chat_id, tools.dispatch(chat_id.0, &call)).await
+                    progress.work(tools.dispatch(chat_id.0, &call)).await
                 }
             };
             let (output, mut tool_images) = mcp::extract_media(output);
@@ -1285,15 +1363,6 @@ pub(crate) async fn run_agent(
                     tool_images.len()
                 ),
             );
-            finish_tool_progress(
-                bot,
-                chat_id,
-                progress,
-                &call.name,
-                failed,
-                tool_started.elapsed(),
-            )
-            .await;
             images.append(&mut tool_images);
             let result_message = ProviderMessage::tool_result(call.id, output);
             messages.push(result_message.clone());
@@ -1309,7 +1378,8 @@ pub(crate) async fn run_agent(
         "agent",
         format!("tool_round_limit={MAX_TOOL_ROUNDS} action=request_final_answer"),
     );
-    let response = with_typing(bot, chat_id, provider.chat(&messages, &[]))
+    let response = progress
+        .work(provider.chat(&messages, &[]))
         .await
         .classify(FailureKind::Provider)?;
     accumulate_usage(&mut usage, &response.usage);
@@ -1429,20 +1499,23 @@ pub(crate) async fn prepare_history(
     chat_id: i64,
 ) -> Result<storage::History> {
     let mut history = database.lock().await.load_active_history(chat_id)?;
-    let (provider, context_window, overhead) = {
+    let (provider, context_window, tools, yolo, overhead) = {
         let state = state.read().await;
         // Everything a request carries besides the history itself. The system prompt, the memory
         // snapshot and the tool schemas are constant per process; the summary is not.
-        let overhead = SYSTEM_PROMPT.len()
-            + state.memory_snapshot.len()
+        let overhead = state.memory_snapshot.len()
             + state.tool_schema_bytes
             + history.summary.as_deref().map_or(0, str::len);
         (
             state.provider.clone(),
             state.config.provider()?.active_context_window(),
+            state.tools.clone(),
+            state.yolo,
             overhead,
         )
     };
+    let workspace = tools.configured_workspace(chat_id).await?;
+    let overhead = overhead + system_instructions(&workspace, yolo).len();
     if compaction::total_bytes(&history.messages)
         <= compaction::message_budget(context_window, overhead)
     {
@@ -1489,6 +1562,7 @@ async fn status_message(
         None => state.provider.active_model().to_owned(),
     };
     let context_window = state.config.provider()?.active_context_window();
+    let approval_mode = approval_label(state.yolo);
     let mcp = if state.mcp_statuses.is_empty() {
         "none".to_owned()
     } else {
@@ -1516,7 +1590,7 @@ async fn status_message(
         None => "none (created after the first successful reply)".to_owned(),
     };
     Ok(format!(
-        "Model: {model}\nContext window: {}\nWorkspace: {workspace}\nRTK: {}\nSession: {session}\nMCP:\n{mcp}\nDatabase: {}",
+        "Model: {model}\nContext window: {}\nWorkspace: {workspace}\nApproval mode: {approval_mode}\nRTK: {}\nSession: {session}\nMCP:\n{mcp}\nDatabase: {}",
         context_window.map_or_else(|| "default".to_owned(), |window| window.to_string()),
         if tools.rtk_enabled() { "on" } else { "off" },
         database.path().display()
@@ -2165,64 +2239,6 @@ pub(crate) async fn send_mcp_images(
     Ok(())
 }
 
-fn user_facing_tool_name(name: &str) -> String {
-    name.rsplit("__").next().unwrap_or(name).replace('_', " ")
-}
-
-fn should_show_tool_progress(name: &str) -> bool {
-    name.contains("__") || matches!(name, "delegate_to_kamui" | "run_command")
-}
-
-async fn send_tool_progress(bot: &Bot, chat_id: ChatId, name: &str) -> Option<MessageId> {
-    if !should_show_tool_progress(name) {
-        return None;
-    }
-    let label = user_facing_tool_name(name);
-    match bot
-        .send_message(chat_id, format!("🛠️ Sedang menjalankan {label}..."))
-        .await
-    {
-        Ok(message) => Some(message.id),
-        Err(error) => {
-            logging::warn(
-                "telegram",
-                format!("tool_progress=send_failed tool={name} error={error:#}"),
-            );
-            None
-        }
-    }
-}
-
-async fn finish_tool_progress(
-    bot: &Bot,
-    chat_id: ChatId,
-    message_id: Option<MessageId>,
-    name: &str,
-    failed: bool,
-    elapsed: Duration,
-) {
-    let Some(message_id) = message_id else {
-        return;
-    };
-    let label = user_facing_tool_name(name);
-    let icon = if failed { "❌" } else { "✅" };
-    let status = if failed { "gagal" } else { "selesai" };
-    let seconds = elapsed.as_secs_f64();
-    if let Err(error) = bot
-        .edit_message_text(
-            chat_id,
-            message_id,
-            format!("{icon} {label} {status} dalam {seconds:.1} detik."),
-        )
-        .await
-    {
-        logging::warn(
-            "telegram",
-            format!("tool_progress=edit_failed tool={name} error={error:#}"),
-        );
-    }
-}
-
 /// The fenced-code-block marker, in the raw Markdown a chunk is cut out of and in the MarkdownV2
 /// `markdown::to_telegram_markdown_v2` produces from it.
 const CODE_FENCE: &str = "```";
@@ -2643,7 +2659,7 @@ async fn switch_model(state: &RwLock<AppState>, model: &str) -> String {
 
 #[derive(Clone, Copy)]
 enum Command {
-    Run,
+    Run { yolo: bool },
     Start,
     Stop,
     Restart,
@@ -2657,10 +2673,17 @@ enum Command {
 }
 
 fn parse_command() -> Result<Command> {
-    let mut args = std::env::args().skip(1);
+    parse_command_args(std::env::args().skip(1))
+}
+
+fn parse_command_args(args: impl Iterator<Item = String>) -> Result<Command> {
+    let mut args = args.peekable();
     let command = match args.next().as_deref() {
-        None => Command::Run,
-        Some("run") => Command::Run,
+        None => Command::Run { yolo: false },
+        Some("--yolo") => Command::Run { yolo: true },
+        Some("run") => Command::Run {
+            yolo: args.next_if(|arg| arg == "--yolo").is_some(),
+        },
         Some("start") => Command::Start,
         Some("stop") => Command::Stop,
         Some("restart") => Command::Restart,
@@ -2901,6 +2924,7 @@ fn print_help() {
     println!("Usage:");
     println!("  kumo            Run the gateway in the foreground (onboards on first run)");
     println!("  kumo run        Same as plain `kumo`, explicit for use as a service ExecStart");
+    println!("  kumo run --yolo Run the gateway without per-tool approval prompts");
     println!("  kumo start      Run the gateway detached in the background");
     println!("  kumo stop       Stop a background instance started with `kumo start`");
     println!("  kumo restart    Stop then start the background instance");
@@ -3117,19 +3141,6 @@ mod tests {
         assert_eq!(turn.answer, "There are 42 errors.");
         // A turn cut short by the round cap stays distinguishable once stored.
         assert_eq!(turn.finish_reason, "tool_round_limit");
-    }
-
-    #[test]
-    fn progress_is_shown_only_for_visible_external_work() {
-        assert!(should_show_tool_progress("mcptools__render_plantuml"));
-        assert!(should_show_tool_progress("delegate_to_kamui"));
-        assert!(should_show_tool_progress("run_command"));
-        assert!(!should_show_tool_progress("read_file"));
-        assert!(!should_show_tool_progress("remember"));
-        assert_eq!(
-            user_facing_tool_name("mcptools__render_plantuml"),
-            "render plantuml"
-        );
     }
 
     #[test]
@@ -3441,6 +3452,7 @@ mod tests {
 
     struct FakeProvider {
         responses: std::sync::Mutex<std::collections::VecDeque<provider::ChatResponse>>,
+        prompts: std::sync::Mutex<Vec<String>>,
     }
 
     #[async_trait::async_trait]
@@ -3451,9 +3463,13 @@ mod tests {
 
         async fn chat(
             &self,
-            _messages: &[ProviderMessage],
+            messages: &[ProviderMessage],
             _tools: &[provider::ToolDefinition],
         ) -> Result<provider::ChatResponse> {
+            self.prompts
+                .lock()
+                .unwrap()
+                .push(messages[0].content.clone());
             self.responses
                 .lock()
                 .unwrap()
@@ -3470,6 +3486,7 @@ mod tests {
         let database = Arc::new(Mutex::new(Database::open_in_memory_for_tests()));
         let tools = ToolRegistry::new(root.clone(), Vec::new(), database, chrono_tz::UTC).unwrap();
         let provider: Arc<dyn ModelProvider> = Arc::new(FakeProvider {
+            prompts: Default::default(),
             responses: std::sync::Mutex::new(std::collections::VecDeque::from([
                 provider::ChatResponse {
                     content: String::new(),
@@ -3504,6 +3521,221 @@ mod tests {
         assert!(result.answer.contains("important detail"));
         assert_eq!(result.usage.total_tokens, 7);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    async fn fake_telegram() -> (Bot, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let bot = Bot::with_client("123:testing", client).set_api_url(url.parse().unwrap());
+        let (calls, recorded) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let method = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_owned();
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    stream.read_line(&mut line).await.unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.unwrap();
+                calls.send(method.clone()).unwrap();
+                let response = if method == "SendMessage" {
+                    r#"{"ok":true,"result":{"message_id":1,"date":1,"chat":{"id":42,"type":"private"}}}"#
+                } else {
+                    r#"{"ok":true,"result":true}"#
+                };
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                );
+                stream.write_all(http.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+        (bot, recorded)
+    }
+
+    #[test]
+    fn yolo_is_explicit_and_only_accepted_for_the_gateway() {
+        let parse = |args: &[&str]| parse_command_args(args.iter().map(|arg| (*arg).to_owned()));
+        assert!(matches!(parse(&[]).unwrap(), Command::Run { yolo: false }));
+        assert!(matches!(
+            parse(&["run"]).unwrap(),
+            Command::Run { yolo: false }
+        ));
+        assert!(matches!(
+            parse(&["run", "--yolo"]).unwrap(),
+            Command::Run { yolo: true }
+        ));
+        assert!(matches!(
+            parse(&["--yolo"]).unwrap(),
+            Command::Run { yolo: true }
+        ));
+        assert!(parse(&["status", "--yolo"]).is_err());
+        assert!(parse(&["run", "--yolo", "--yolo"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn yolo_dispatches_a_gated_tool_while_standard_mode_honors_denial() {
+        for yolo in [false, true] {
+            let (bot, mut calls) = fake_telegram().await;
+            let chat = ChatId(42);
+            let database = Arc::new(Mutex::new(Database::open_in_memory_for_tests()));
+            let root = std::env::temp_dir().canonicalize().unwrap();
+            let override_dir = root.join(format!("kumo-workspace-{}", Uuid::new_v4()));
+            std::fs::create_dir(&override_dir).unwrap();
+            if yolo {
+                database
+                    .lock()
+                    .await
+                    .set_workspace_for_chat(chat.0, &override_dir)
+                    .unwrap();
+            }
+            let provider = Arc::new(FakeProvider {
+                prompts: Default::default(),
+                responses: std::sync::Mutex::new(
+                    [
+                        provider::ChatResponse {
+                            content: String::new(),
+                            tool_calls: vec![provider::ToolCall {
+                                id: "command-1".to_owned(),
+                                name: "run_command".to_owned(),
+                                arguments: r#"{"command":"echo workspace-probe"}"#.to_owned(),
+                            }],
+                            usage: Usage::default(),
+                            finish_reason: "tool_calls".to_owned(),
+                        },
+                        provider::ChatResponse {
+                            content: "Selesai.".to_owned(),
+                            tool_calls: Vec::new(),
+                            usage: Usage::default(),
+                            finish_reason: "stop".to_owned(),
+                        },
+                    ]
+                    .into(),
+                ),
+            });
+            let state = RwLock::new(AppState {
+                config: toml::from_str(
+                    "[telegram]\nbot_token = 'testing'\nbot_username = 'kumo_test'\nowner_user_id = 42"
+                ).unwrap(),
+                provider: provider.clone(),
+                tools: ToolRegistry::new(root.clone(), Vec::new(), database.clone(), chrono_tz::UTC).unwrap(),
+                yolo,
+                mcp_statuses: Vec::new(),
+                memory_snapshot: String::new(),
+                tool_schema_bytes: 0,
+            });
+            let approvals: PendingApprovals = Arc::new(Mutex::new(HashMap::new()));
+            let questions: PendingQuestions = Arc::new(Mutex::new(HashMap::new()));
+            let mut progress = TurnProgress::new(&bot, chat);
+            let turn = run_agent(
+                &mut progress,
+                &state,
+                &approvals,
+                &questions,
+                &database,
+                storage::History {
+                    messages: Vec::new(),
+                    summary: None,
+                },
+                ProviderMessage::user("Gas"),
+            );
+            let deny = async {
+                if !yolo {
+                    while calls.recv().await.unwrap() != "SendMessage" {}
+                    let nonce = approvals.lock().await.keys().next().unwrap().clone();
+                    approvals
+                        .lock()
+                        .await
+                        .remove(&nonce)
+                        .unwrap()
+                        .send(ApprovalOutcome::Deny)
+                        .unwrap();
+                }
+            };
+            let (turn, ()) =
+                tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(turn, deny) })
+                    .await
+                    .unwrap();
+            let turn = turn.unwrap();
+            let result = turn
+                .record
+                .iter()
+                .find(|m| m.tool_call_id.as_deref() == Some("command-1"))
+                .unwrap();
+            let events = database.lock().await.list_audit_events(chat.0, 10).unwrap();
+            let prompts = provider.prompts.lock().unwrap();
+            let expected_workspace = if yolo { &override_dir } else { &root };
+            assert!(prompts[0].contains(&format!(
+                "Active workspace on the host: {}",
+                expected_workspace.display()
+            )));
+            assert!(prompts[0].contains("use list_directory and read_file first"));
+            if yolo {
+                assert!(result.content.contains("workspace-probe"));
+                assert!(
+                    !std::iter::from_fn(|| calls.try_recv().ok())
+                        .any(|method| method == "SendMessage")
+                );
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| event.event_type == "approval" && event.outcome == "yolo")
+                );
+            } else {
+                assert!(result.content.starts_with("User denied"));
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| event.event_type == "approval" && event.outcome == "denied")
+                );
+            }
+            std::fs::remove_dir(override_dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn progress_appears_for_one_slow_operation_and_is_removed() {
+        let (bot, mut calls) = fake_telegram().await;
+        let mut progress = TurnProgress::new(&bot, ChatId(42));
+        progress.work(async {}).await;
+        assert!(calls.try_recv().is_err());
+        progress
+            .work(tokio::time::sleep(
+                SLOW_OPERATION + Duration::from_millis(250),
+            ))
+            .await;
+        progress.clear().await;
+        progress
+            .work(tokio::time::sleep(
+                SLOW_OPERATION + Duration::from_millis(250),
+            ))
+            .await;
+        progress.clear().await;
+        let methods = std::iter::from_fn(|| calls.try_recv().ok())
+            .filter(|method| method != "SendChatAction")
+            .collect::<Vec<_>>();
+        assert_eq!(methods, ["SendMessage", "DeleteMessage"]);
     }
 
     /// Every class of turn failure used to reach the owner as "the model provider could not
