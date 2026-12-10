@@ -264,7 +264,7 @@ async fn run_scheduled_task(
     prompt: &str,
     recurrence_note: Option<String>,
 ) -> Result<()> {
-    let history = prepare_history(state, database, chat_id.0).await?;
+    let history = prepare_history(state, database, chat_id.0, None).await?;
     let turn = run_agent(
         progress,
         state,

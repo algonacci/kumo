@@ -31,6 +31,7 @@ pub const RESERVED: &[&str] = &[
     "resume",
     "rtk",
     "sessions",
+    "skills",
     "status",
     "workspace",
 ];

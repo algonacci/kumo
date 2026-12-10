@@ -167,6 +167,8 @@ status if anything failed, so it's usable as a pre-flight check in a script.
 - `/audit` shows the latest tool and approval events for this chat independently of session
   history.
 - `/jobs` lists recent background commands; `/jobs stop <id>` stops one that is still running.
+- `/skills` lists Agent Skills installed for the account running Kumo. Use `/skills <name>` to
+  learn about a skill or add a task after its name to use it in the current turn.
 - `/commands` lists user-defined Markdown command templates available in this workspace.
 - `/rtk`, `/rtk on`, and `/rtk off` inspect or change optional RTK command compression.
 - `/model` shows the active model.
@@ -186,6 +188,27 @@ resolves to nothing.
 Normal text messages continue the active session for that Telegram chat. Completed turns are stored
 in SQLite, including tool requests, tool results, and token usage. A session is created lazily only
 after the first complete answer is delivered. Failed or partially delivered turns are not stored.
+
+## Shared agent rules and skills
+
+Kumo reads local rules for each turn, including scheduled turns. For shared global rules it
+looks for `scripts/global-CLAUDE.md` in the service account's `~/Documents/GitHub/second-brain`
+or `~/second-brain` checkout. It falls back to the installed global Markdown rules for
+Codex, OpenCode, Claude Code, or pi, in that order.
+
+For the active workspace, Kumo looks from the Git repository root down to the workspace directory.
+In each directory it uses the first readable file among `AGENTS.override.md`, `AGENTS.md`,
+`CLAUDE.md`, and `.claude/CLAUDE.md`. A workspace outside a Git repo uses its own rule file.
+Kumo passes the rules to the model in order from global to most specific.
+
+`/skills` uses `~/.agents/skills/<name>/SKILL.md`, including skill directories linked by an
+installer. A selected skill applies to that turn. Rule and skill text is limited to 32 KiB per
+file and 48 KiB total per turn. When space is limited, a selected skill and rules closest to
+the workspace get priority. Tool calls follow the running gateway's approval mode.
+
+Host setup uses the same local rule and skill files as the other agents. Kumo discovers those
+files as installed, with no per-host Kumo template or memory entry to configure. An older
+custom `skills.md` template is reported under `/commands`. Rename it to keep it as a separate command.
 
 ## User-defined commands
 

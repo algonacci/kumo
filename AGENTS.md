@@ -62,6 +62,7 @@ src/
 │                  prompt. No I/O — the caller (prepare_history) does the provider call.
 ├── scheduler.rs   the 30-second poller: due tasks, stale-task notices, finished background jobs.
 ├── commands.rs    user-defined Markdown prompt templates (/name), global + workspace.
+├── guidance.rs    per-turn global and workspace Markdown rules, universal Agent Skill lookup.
 ├── markdown.rs    Markdown → Telegram MarkdownV2, with escaping. The riskiest formatting code.
 ├── onboarding.rs  first-run setup: BotFather, pairing nonce, owner detection, provider, workspace.
 ├── daemon.rs      kumo start/stop/restart: detached child, PID file, process scan.
@@ -162,11 +163,15 @@ SQLite immediately, so `/memory` shows the change and the conversation does not 
 is deliberate (a system prompt should not change mid-turn, and re-reading defeats prompt-prefix
 caching); `/memory`'s own doc comment says so at `main.rs:1572`.
 
-**Compaction budgets the whole request, not the messages.** `prepare_history` (`main.rs:1401`) sums
-the system prompt, the memory snapshot, `tool_schema_bytes`, and the current summary as overhead,
+**Compaction budgets the whole request, not the messages.** `prepare_history` sums the system
+prompt, memory snapshot, `tool_schema_bytes`, local guidance, and the current summary as overhead,
 subtracts it from the threshold (~4 bytes/token × half the window, `compaction.rs:14`), and never
 lets history fall below 8 KiB (`compaction.rs:12`) — because summarizing messages cannot shrink a
 tool schema. Connecting a large MCP server therefore legitimately compacts sooner.
+
+**Rules and skills apply to the current turn.** `prepare_history` reads Markdown rules and carries
+them into `run_agent` alongside the optional skill selected by `/skills`. The rendered guidance
+is request context. The stored turn contains the user message and tool trail.
 
 **Commands run through a shell; the shell differs by platform.** `run_command` (`tools.rs:516`)
 spawns `cmd /C <command>` on Windows and `sh -c <command>` elsewhere, in the chat's workspace, with
